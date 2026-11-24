@@ -1,10 +1,22 @@
+import { stat } from "node:fs/promises";
+import { extname } from "node:path";
+
 import { ARTIFACT_TOOL_CONTRACTS } from "../contracts/artifactToolContracts.js";
 import { OPEN_BINARY_TOOL_CONTRACT } from "../contracts/openBinaryToolContract.js";
 import { contractNamed } from "./contractCliDescription.js";
 import type { CliSessionTarget } from "./contractCliDescriptionTypes.js";
 import { registerContractCommand } from "./contractCommand.js";
+import type { ContractCommandContext } from "./contractCommand.js";
 import { PRODUCER_LIMITS_HELP } from "./producerLimitsOption.js";
 import { runOnSessionTarget } from "./contractCommandRunners.js";
+import { openableAppleBundleExtension } from "../domain/apple/appleBundleTypes.js";
+import { absoluteCallerPath } from "../filesystem/callerPath.js";
+import { projectAnalysisError } from "../domain/analysisErrorProjection.js";
+import { publishCliAnalysisEvidence } from "./analysisEvidenceDelivery.js";
+import {
+  inspectDirectoryArtifact,
+  type DirectoryArtifactInspectionInput,
+} from "../application/artifacts/DirectoryArtifactInspection.js";
 
 import type { DirectAnalysis } from "../composition/directAnalysis.js";
 import { createArtifactExtractionDestination } from "../application/artifacts/ArtifactExtractionDestination.js";
@@ -23,12 +35,22 @@ export const registerArtifactCommands = (
   registerAppleBundleCommands(cli, logger, runProviderAnalysis);
 };
 
+const TARGET_DESCRIPTION = "Application or package path";
+
+/**
+ * Inspect also takes a plain non-bundle directory through its one-shot
+ * route; both inspect-artifact routes must take the same positional shape,
+ * so they share one spelling verbatim. Extraction has no directory route.
+ */
+const INSPECT_TARGET_DESCRIPTION =
+  "Application, package, or plain directory path";
+
 /**
  * The artifact as an MCP client opens it: an ESP flash dump is selected with
  * `open_binary`'s format and flash fields.
  */
 const artifactTarget = {
-  description: "Application or package path",
+  description: TARGET_DESCRIPTION,
   open: {
     contract: OPEN_BINARY_TOOL_CONTRACT,
     fields: {
@@ -52,7 +74,7 @@ const artifactTarget = {
 const artifactFields = {
   artifact_limits: {
     description:
-      "JSON artifact producer admissions: bun, dotnet_bundle, node_sea, godot, android_sparse_image, android_super_image, android_vbmeta, media_asset, android_dtbo, swf, and expanded_bytes. Omitted fields keep defaults; changes apply on the next call without restart. Independent of summary/paging and client delivery limits.",
+      "JSON artifact producer admissions: bun, dotnet_bundle, node_sea, godot, nuitka, android_sparse_image, android_super_image, android_vbmeta, media_asset, android_dtbo, swf, and expanded_bytes. Omitted fields keep defaults; changes apply on the next call without restart. Independent of summary/paging and client delivery limits.",
   },
   integrity_policy: {
     description: "Behavior when declared artifact integrity does not match",
@@ -73,13 +95,23 @@ const registerInventoryCommands = (
     {
       description:
         "Inspect one artifact and return all available observations and next probes",
-      sessionTarget: artifactTarget,
+      sessionTarget: {
+        ...artifactTarget,
+        description: INSPECT_TARGET_DESCRIPTION,
+      } as const satisfies CliSessionTarget,
       jsonText: ["artifact_limits"],
       fields: artifactFields,
       omit: { path: "The positional target is the selected file or directory" },
       evidenceDelivery: true,
     },
-    run,
+    // Standalone directories are CLI-only: a plain non-bundle directory
+    // path takes the one-shot directory route without opening a session;
+    // every other target keeps the session target the MCP tools share.
+    async (input, context) => {
+      if (await takesPlainDirectoryTarget(input))
+        return runDirectoryInspectArtifact(input, context);
+      return run(input, context);
+    },
   );
   registerContractCommand(
     cli,
@@ -109,6 +141,71 @@ const registerInventoryCommands = (
         context,
       ),
   );
+};
+
+/** Select the directory route only for a plain non-bundle directory. An
+ * openable Apple bundle keeps the session route that opens its program
+ * file, whatever trailing separator the caller typed. */
+const takesPlainDirectoryTarget = async (
+  values: Readonly<Record<string, unknown>>,
+): Promise<boolean> => {
+  const { path } = values;
+  if (typeof path !== "string") return false;
+  try {
+    if (!(await stat(path)).isDirectory()) return false;
+    // `extname` sees no extension behind a trailing separator
+    // ("Fixture.app/"), so the separators are dropped first. Other Apple
+    // bundle types take this route too: the session route inventories any
+    // directory as a tree (ArtifactPathInspection), so refusing them here
+    // would change `main`'s answer instead of preserving it.
+    const extension = extname(path.replace(/[\\/]+$/u, ""));
+    return openableAppleBundleExtension(extension) === undefined;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * One-shot inspect_artifact over the plain directory the caller named. The
+ * session target stays untouched: MCP keeps `open_binary`'s file/bundle
+ * admission, and this route never opens a session.
+ */
+const runDirectoryInspectArtifact = async (
+  input: object,
+  context: ContractCommandContext,
+): Promise<unknown> => {
+  const { sessionTarget, signal, delivery } = context;
+  if (sessionTarget === undefined)
+    throw new Error("inspect_artifact declares no directory target");
+  const result = await inspectDirectoryArtifact(
+    absoluteCallerPath(sessionTarget),
+    input as DirectoryArtifactInspectionInput,
+    { signal },
+  );
+  if (result.ok)
+    return delivery === undefined
+      ? result.value
+      : publishCliAnalysisEvidence(result, {
+          operation: "inspect_artifact",
+          signal,
+          detail: delivery.detail,
+          evidenceOutput: delivery.evidenceOutput,
+        });
+  const failure = {
+    error: "Analysis failed",
+    ...projectAnalysisError(result.error),
+  };
+  return delivery === undefined
+    ? failure
+    : publishCliAnalysisEvidence(
+        { ok: false, error: failure },
+        {
+          operation: "inspect_artifact",
+          signal,
+          detail: delivery.detail,
+          evidenceOutput: delivery.evidenceOutput,
+        },
+      );
 };
 
 /**

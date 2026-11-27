@@ -208,6 +208,18 @@
       "reason": "Duplicate-blob verification work is bounded by the carrier's own file size, so the bound grows with the admitted input."
     }
   },
+  "src/artifacts/nuitka/NuitkaArtifactReader.ts": {
+    "failure.limit.name": {
+      "class": "forwarding",
+      "reason": "Projects the KAY parser's own named allowance (`failure.limit.name`); the value is declared by that parser as the recognition-time memory cap."
+    }
+  },
+  "src/artifacts/nuitka/NuitkaMemberStream.ts": {
+    "KAY_GLOBAL_FRAME_ALLOWANCE_NAME": {
+      "class": "forwarding",
+      "reason": "Forwards the KAY parser's own named allowance (`NUITKA_KAY_MAX_DECOMPRESSED_BYTES`, the `Nuitka KAY global frame` cap); the load phase admitted the same frame under it, so the retained inflation only repeats that decision."
+    }
+  },
   "src/browser/WebBundleAnalysisWorker.ts": {
     "\"The web-bundle worker transfer allowance\"": {
       "class": "pending",

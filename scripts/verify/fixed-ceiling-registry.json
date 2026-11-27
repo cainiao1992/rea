@@ -149,6 +149,12 @@
       "reason": "An SMD dump is the same program image in 16 KiB blocks after a 512-byte copier header, so 512 blocks is that 8 MiB ceiling."
     }
   },
+  "src/artifacts/ArtifactMemberRangeReader.ts": {
+    "\"The member annotation window\"": {
+      "class": "representation",
+      "reason": "The annotator retains at most one member window per member in memory; the bound sizes that retained buffer, it is not a caller budget."
+    }
+  },
   "src/artifacts/N64RomArtifactReader.ts": {
     "\"The Nintendo 64 ROM size allowance\"": {
       "class": "format",

@@ -111,19 +111,6 @@ export const nuitkaFormatClaimSchema = z.strictObject({
 });
 export type NuitkaFormatClaim = z.infer<typeof nuitkaFormatClaimSchema>;
 
-/**
- * Typed facts for a range claimed by multiple confirmed formats whose nesting
- * cannot be proven from member boundaries; candidates are sorted by format ID.
- */
-export const nuitkaFormatConflictFactsSchema = z.strictObject({
-  field: z.string(),
-  nesting: z.enum(["outer-owned", "inner-member", "undetermined"]),
-  candidates: z.array(nuitkaFormatClaimSchema),
-});
-export type NuitkaFormatConflictFacts = z.infer<
-  typeof nuitkaFormatConflictFactsSchema
->;
-
 // ---- Constants blob module/constant facts.
 // These schemas type the decoder output for the inventory
 // aggregation; fields are filled only from confirmed chunk-stream

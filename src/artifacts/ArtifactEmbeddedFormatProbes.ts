@@ -45,8 +45,12 @@ import type {
   NuitkaStructureProbe,
   NuitkaLocatedStructure,
 } from "../domain/nuitka/NuitkaStructureProbe.js";
-import { parseKaxKayStream } from "../domain/nuitka/NuitkaKaxKayStreamParser.js";
-import { NUITKA_KAX_MAGIC } from "../domain/nuitka/NuitkaWireFormat.js";
+import { scanNuitkaMemberSpans } from "../domain/nuitka/NuitkaKaxKayStreamParser.js";
+import {
+  NUITKA_KAX_MAGIC,
+  NUITKA_KAY_MAGIC,
+  NUITKA_ZSTD_FRAME_MAGIC,
+} from "../domain/nuitka/NuitkaWireFormat.js";
 
 const NODE_SEA_ISOLATED_LIMIT_PARAMETERS = new Set([
   "artifact_limits.node_sea.recognition_header_count",
@@ -59,6 +63,59 @@ const NUITKA_EXPANDED_LIMIT_PARAMETER = "artifact_limits.nuitka.expanded_bytes";
  * image was examined, so the verdict says nothing about this image. */
 export const gatedBySize = (nuitka: NuitkaStructureProbe): boolean =>
   nuitka.status === "limited" && nuitka.sizeGated === true;
+
+/** Whether one confirmed range lies fully inside a KAX/KAY member's stored
+ * data span. This is the owner's member-containment decision: a format whose
+ * range starts inside a member's bytes belongs to that member, not to the
+ * enclosing executable. Compressed KAY global streams have no byte-mappable
+ * member spans and fail closed. */
+export const claimInsideNuitkaStreamPayload = (
+  payload: Buffer,
+  claim: { readonly offset: number; readonly length: number | null },
+  maxRecords: number,
+  dialects: readonly ("posix" | "windows")[] = ["posix", "windows"],
+): boolean => {
+  if (claim.length === null) return false;
+  const start = claim.offset;
+  const end = start + claim.length;
+  if (start < 0 || end > payload.length) return false;
+  const magic = payload.subarray(0, NUITKA_KAX_MAGIC.length);
+  const isKax = magic.equals(NUITKA_KAX_MAGIC);
+  if (!isKax && !magic.equals(NUITKA_KAY_MAGIC)) return false;
+  // A KAY global frame has no byte-mappable member spans: fail closed rather
+  // than inflating it here.
+  if (
+    !isKax &&
+    payload
+      .subarray(
+        NUITKA_KAY_MAGIC.length,
+        NUITKA_KAY_MAGIC.length + NUITKA_ZSTD_FRAME_MAGIC.length,
+      )
+      .equals(NUITKA_ZSTD_FRAME_MAGIC)
+  )
+    return false;
+  for (const dialect of dialects) {
+    for (const withCrc of [false, true]) {
+      const scanned = scanNuitkaMemberSpans(
+        payload,
+        NUITKA_KAX_MAGIC.length,
+        payload.length,
+        { dialect, withCrc, perFile: !isKax },
+        maxRecords,
+      );
+      if (scanned.status !== "complete") continue;
+      if (
+        scanned.spans.some(
+          (span) =>
+            start >= span.contentOffset &&
+            end <= span.contentOffset + span.contentLength,
+        )
+      )
+        return true;
+    }
+  }
+  return false;
+};
 
 /** Completed observations and explicit recognition limits; null alone is examined absence. */
 export interface ArtifactEmbeddedFormatProbeFacts {
@@ -297,6 +354,67 @@ export class ArtifactEmbeddedFormatProbes {
       : [];
   }
 
+  /** A limited Nuitka recognition keeps the named reader-admission recovery
+   * fields; callers must not replace it with a plain limit failure. */
+  nuitkaLimitFailure(
+    probe: Extract<NuitkaStructureProbe, { status: "limited" }>,
+  ): ArtifactReaderFailure {
+    const limits = this.limits.nuitka;
+    let admission: ArtifactReaderFailure | undefined;
+    switch (probe.limit) {
+      case "artifact_limits.nuitka.metadata_read_bytes":
+        admission = artifactReaderLimitFailure(
+          probe.limit,
+          limits.metadata_read_bytes,
+          "bytes",
+          undefined,
+          "file-size",
+        );
+        break;
+      case "artifact_limits.nuitka.expanded_bytes":
+        admission = artifactReaderLimitFailure(
+          probe.limit,
+          limits.expanded_bytes,
+          "bytes",
+          undefined,
+          "capacity",
+        );
+        break;
+      case "artifact_limits.nuitka.member_bytes":
+        admission = artifactReaderLimitFailure(
+          probe.limit,
+          limits.member_bytes,
+          "bytes",
+          undefined,
+          "file-size",
+        );
+        break;
+      case "artifact_limits.nuitka.member_count":
+        admission = artifactReaderLimitFailure(
+          probe.limit,
+          limits.member_count,
+          "count",
+          undefined,
+          "capacity",
+        );
+        break;
+    }
+    const message = `Nuitka structure recognition stopped before payload evidence: ${probe.message}`;
+    if (admission === undefined)
+      return new ArtifactReaderFailure("limit", message);
+    // Keep the recognition-owned wording while retaining the structured
+    // readerLimit recovery fields from the shared helper.
+    return new ArtifactReaderFailure("limit", message, {
+      ...(admission.boundary === undefined
+        ? {}
+        : { boundary: admission.boundary }),
+      userMessage: message,
+      ...(admission.readerLimit === undefined
+        ? {}
+        : { readerLimit: admission.readerLimit }),
+    });
+  }
+
   async nuitka(): Promise<NuitkaStructureProbe> {
     abortIfNeeded(this.signal);
     if (this.#facts.nuitka !== undefined) return this.#facts.nuitka;
@@ -310,6 +428,7 @@ export class ArtifactEmbeddedFormatProbes {
         metadataReadBytes: this.limits.nuitka.metadata_read_bytes,
         expandedBytes: this.limits.nuitka.expanded_bytes,
         memberCount: this.limits.nuitka.member_count,
+        memberBytes: this.limits.nuitka.member_bytes,
       },
     );
     // A confirmed carrier whose decompression exceeds the budget is a
@@ -356,27 +475,12 @@ export class ArtifactEmbeddedFormatProbes {
       structure.payloadOffset,
     );
     if (read.bytesRead !== structure.payloadLength) return false;
-    const parsed = parseKaxKayStream({
+    return claimInsideNuitkaStreamPayload(
       payload,
-      dialect: structure.dialect,
-      closedCarrier: structure.carrier === "pe-resource",
-      carrierLength: structure.payloadLength,
-    });
-    if (parsed.status !== "parsed") return false;
-    // Member content offsets live in the parser's post-magic stream
-    // coordinates; only the plaintext (KAX and per-file KAY) layouts keep
-    // them comparable to payload offsets. A KAY global frame stores
-    // members inside a compressed stream whose span positions cannot be
-    // mapped back, so nesting stays unproven there (fail-closed).
-    if (parsed.archiveMode === "single-stream") return false;
-    const streamStart = NUITKA_KAX_MAGIC.length;
-    return parsed.entries.some((entry) => {
-      const span = entry.contentOffset;
-      const length = entry.compressedSize ?? entry.declaredSize;
-      if (span === null || length === null) return false;
-      const spanStart = span + streamStart;
-      return start >= spanStart && end <= spanStart + length;
-    });
+      { offset: start, length: claim.length },
+      this.limits.nuitka.member_count,
+      [structure.dialect],
+    );
   }
 
   completedFacts(): ArtifactEmbeddedFormatProbeFacts {

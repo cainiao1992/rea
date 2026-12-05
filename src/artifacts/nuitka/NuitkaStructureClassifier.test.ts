@@ -36,7 +36,10 @@ import {
   NUITKA_ZSTD_FRAME_MAGIC,
   type NuitkaTocFixtureEntry,
 } from "./Nuitka.fixture.js";
-import { classifyNuitkaStructure } from "./NuitkaStructureClassifier.js";
+import {
+  classifyNuitkaMetadataOnly,
+  classifyNuitkaStructure,
+} from "./NuitkaStructureClassifier.js";
 
 const posixMembers = [
   { name: "hello.bin", flags: 0, content: Buffer.from("bytes", "utf8") },
@@ -753,5 +756,77 @@ describe("fat Mach-O slice admission", () => {
     expect(probe.status).toBe("unsupported");
     if (probe.status !== "unsupported") return;
     expect(probe.claims).toHaveLength(2);
+  });
+});
+
+describe("metadata-only container formats", () => {
+  it("recognizes a metadata-only module in a FAT64 universal binary", async () => {
+    const thin = machoConstCarrier(
+      headerlessIncbinRegion([
+        { name: NUITKA_BYTECODE_CHUNK_NAME, part: bytecodeChunkPart(0) },
+      ]),
+      MACHO_CPUTYPE_ARM64,
+    );
+    const fat = fatMachoCarrier(
+      [{ cpuType: MACHO_CPUTYPE_ARM64, image: thin.bytes }],
+      { fat64: true },
+    );
+
+    const probe = await classifyNuitkaMetadataOnly(fat.bytes, 1024 * 1024);
+
+    // The shared container owner accepts FAT64 and the swapped fat headers;
+    // a second magic table here refused the image before the constants blob
+    // was ever examined, so no module fact was published.
+    expect(probe.status).toBe("located");
+  });
+  it("reads the module shape from the slice that owns the blob", async () => {
+    // Byte 12 of a fat file is the first arch record's cpuSubtype, 2 here,
+    // which is also MH_EXECUTE. Reading the whole file labels this dylib
+    // slice as an accelerated executable.
+    const thin = machoConstCarrier(
+      headerlessIncbinRegion([
+        { name: NUITKA_BYTECODE_CHUNK_NAME, part: bytecodeChunkPart(0) },
+      ]),
+      MACHO_CPUTYPE_ARM64,
+      { filetype: 6 }, // MH_DYLIB
+    );
+    const fat = fatMachoCarrier(
+      [{ cpuType: MACHO_CPUTYPE_ARM64, cpuSubtype: 2, image: thin.bytes }],
+      { fat64: true },
+    );
+
+    const probe = await classifyNuitkaMetadataOnly(fat.bytes, 1024 * 1024);
+
+    expect(probe.status).toBe("located");
+    if (probe.status !== "located") return;
+    if (probe.structure.layout !== "metadata-only")
+      throw new Error("expected a metadata-only structure");
+    expect(probe.structure.moduleShape).toBe("shared-library");
+    expect(probe.structure.compileMode).toBe("module");
+  });
+
+  it("does not mistake a swapped fat table's CPU subtype for the filetype", async () => {
+    // A swapped fat table stores its subtype little-endian, so a whole-file
+    // u32 read at byte 12 sees 2, exactly MH_EXECUTE, for this dylib slice.
+    const thin = machoConstCarrier(
+      headerlessIncbinRegion([
+        { name: NUITKA_BYTECODE_CHUNK_NAME, part: bytecodeChunkPart(0) },
+      ]),
+      MACHO_CPUTYPE_ARM64,
+      { filetype: 6 }, // MH_DYLIB
+    );
+    const fat = fatMachoCarrier(
+      [{ cpuType: MACHO_CPUTYPE_ARM64, cpuSubtype: 2, image: thin.bytes }],
+      { fat64: true, swapped: true },
+    );
+
+    const probe = await classifyNuitkaMetadataOnly(fat.bytes, 1024 * 1024);
+
+    expect(probe.status).toBe("located");
+    if (probe.status !== "located") return;
+    if (probe.structure.layout !== "metadata-only")
+      throw new Error("expected a metadata-only structure");
+    expect(probe.structure.moduleShape).toBe("shared-library");
+    expect(probe.structure.compileMode).toBe("module");
   });
 });

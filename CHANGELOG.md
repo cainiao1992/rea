@@ -315,6 +315,7 @@
 - Read Lua 5.1 chunks written by OpenWrt with separate integer constants. Unsupported widths now point to the header byte that declared them. [#26568](https://github.com/morluto/rea/issues/26568)
 
 - Honor cancellation while a JVM debug inspection waits for an earlier JAR reader to close. The existing cleanup continues. [#1065](https://github.com/morluto/rea/issues/1065).
+- Use jadx-headless-mcp 0.9.0 for the Android bridge. Set `REA_JADX_MCP_JAR` to the 0.9.0 release JAR (SHA-256 `690e9e822dc28f004b12d15cc621a2876b81afc60f16c7a3d27350aeea6d6f00`); REA-facing Android tools and results are unchanged. [#23647](https://github.com/morluto/rea/issues/23647).
 
 - Apply the configured archive member limit when inspecting JVM debug metadata from a JAR. The error identifies `artifact.member_count` and how to raise it.
 

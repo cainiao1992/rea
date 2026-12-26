@@ -228,6 +228,7 @@ export const fixedCeilingConstraint = (
     reportedLimits = null,
     ...options
   }: AnalysisErrorOptions & {
+    readonly requestSent?: boolean;
     readonly reportedLimits?: AnalysisResourceConstraintError["reportedLimits"];
   } = {},
 ): AnalysisResourceConstraintError =>
